@@ -1,0 +1,2074 @@
+#!/usr/bin/env python3
+"""nginx-blocklist -- block client addresses in nginx by serving them 444.
+
+Companion to nginx-ratelimit: same validate-then-commit discipline, same exit
+codes, same flags. Python 3 standard library only. See README.md for design
+notes and the nginx behaviour that was verified during development.
+"""
+
+import argparse
+import datetime
+import difflib
+import errno
+import fcntl
+import fnmatch
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+# --------------------------------------------------------------------------
+# Paths and tunables. Every one is overridable by environment variable so the
+# test suite can exercise the real code paths without root and without
+# touching the system's nginx.
+# --------------------------------------------------------------------------
+
+def _env(name, default):
+    return os.environ.get(name, default)
+
+
+# The geo wrapper. http context, so it lives in conf.d and is picked up by the
+# usual `include /etc/nginx/conf.d/*.conf;`.
+CONF_PATH = _env("NGINX_BLOCKLIST_CONF", "/etc/nginx/conf.d/blocklist.conf")
+# The generated entry list, included *inside* the geo block. Deliberately NOT
+# in conf.d: `include conf.d/*.conf` would also pull it in at http level, where
+# a bare `1.2.3.4/32 1;` is a syntax error.
+ENTRIES_PATH = _env("NGINX_BLOCKLIST_ENTRIES", "/etc/nginx/blocked_ips.conf")
+# The enforcement snippet. server context -- `return` cannot live at http level,
+# so this is included into each server block rather than conf.d.
+SNIPPET_PATH = _env("NGINX_BLOCKLIST_SNIPPET", "/etc/nginx/snippets/blocklist.conf")
+
+STATE_DIR = _env("NGINX_BLOCKLIST_STATE_DIR", "/var/lib/nginx-blocklist")
+STATE_PATH = os.path.join(STATE_DIR, "state.json")
+BACKUP_DIR = os.path.join(STATE_DIR, "backups")
+LOCK_PATH = os.path.join(STATE_DIR, "lock")
+
+NGINX_BIN = _env("NGINX_BLOCKLIST_NGINX_BIN", "nginx")
+NGINX_ARGS = shlex.split(_env("NGINX_BLOCKLIST_NGINX_ARGS", ""))
+SKIP_ROOT_CHECK = _env("NGINX_BLOCKLIST_SKIP_ROOT_CHECK", "") == "1"
+ACCESS_LOG = _env("NGINX_BLOCKLIST_ACCESS_LOG", "/var/log/nginx/access.log")
+
+# Operator-maintained addresses that must never be blocked, one per line.
+NEVER_BLOCK_PATH = _env("NGINX_BLOCKLIST_NEVER_BLOCK", "/etc/nginx-blocklist/never-block")
+
+BACKUP_KEEP = 20
+DEFAULT_RELOAD_INTERVAL = float(_env("NGINX_BLOCKLIST_RELOAD_INTERVAL", "10"))
+
+# The geo variable and the status served to a match. 444 is nginx's
+# "close the connection without a response" pseudo-status: verified to produce
+# an empty reply and to be logged as 444 in the access log.
+GEO_VAR = _env("NGINX_BLOCKLIST_VAR", "bad_client")
+BLOCK_STATUS = 444
+
+# Blocking a broad prefix by accident is the expensive mistake this tool can
+# make, so anything looser than these needs --force.
+BROAD_V4_PREFIX = 24
+BROAD_V6_PREFIX = 48
+
+EXIT_OK = 0
+EXIT_USAGE = 1
+EXIT_VALIDATION = 2
+EXIT_NOT_ROOT = 3
+EXIT_NO_NGINX = 4
+
+
+class ToolError(Exception):
+    """Fatal, user-facing error carrying an exit code."""
+
+    def __init__(self, message, code=EXIT_USAGE, detail=None):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.detail = detail
+
+
+# --------------------------------------------------------------------------
+# Output
+# --------------------------------------------------------------------------
+
+class Out:
+    def __init__(self, json_mode=False, quiet=False):
+        self.json_mode = json_mode
+        self.quiet = quiet
+
+    def say(self, text):
+        if not self.json_mode and not self.quiet:
+            print(text)
+
+    def warn(self, text):
+        if not self.json_mode:
+            print(text, file=sys.stderr)
+
+    def emit(self, payload):
+        if self.json_mode:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+
+
+def utcnow():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(text):
+    if not text:
+        return None
+    try:
+        return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc
+        )
+    except (ValueError, TypeError):
+        return None
+
+
+DURATION_RE = re.compile(r"^(\d+)\s*([smhdw]?)$", re.I)
+DURATION_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+
+
+def parse_duration(text):
+    """'30m', '2h', '7d', '3600' -> seconds. Raises ToolError."""
+    match = DURATION_RE.match(str(text).strip())
+    if not match:
+        raise ToolError(
+            "not a duration: %r (expected e.g. 900, 30m, 2h, 7d, 1w)" % text,
+            EXIT_USAGE,
+        )
+    return int(match.group(1)) * DURATION_UNITS[match.group(2).lower()]
+
+
+def human_duration(seconds):
+    seconds = int(seconds)
+    if seconds < 0:
+        return "expired"
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return "%d%s" % (seconds // size, unit)
+    return "%ds" % seconds
+
+
+# --------------------------------------------------------------------------
+# Networks
+# --------------------------------------------------------------------------
+
+def normalise_cidr(text):
+    """Return a canonical CIDR string, or raise ToolError.
+
+    A bare address becomes an explicit /32 or /128 so everything downstream --
+    the generated file, the state keys, the safety checks -- deals in networks
+    and never in two shapes of the same thing.
+    """
+    try:
+        net = ipaddress.ip_network(str(text).strip(), strict=False)
+    except ValueError as exc:
+        raise ToolError("not a valid IP or CIDR: %s (%s)" % (text, exc), EXIT_USAGE)
+    return str(net)
+
+
+def net_of(cidr):
+    return ipaddress.ip_network(cidr, strict=False)
+
+
+def sort_networks(entries):
+    """Deterministic order: IPv4 before IPv6, then by network address."""
+    def key(item):
+        net = net_of(item)
+        return (net.version, int(net.network_address), net.prefixlen)
+    return sorted(set(entries), key=key)
+
+
+# --------------------------------------------------------------------------
+# Config generation
+#
+# Three generated files, each rewritten whole. Nothing is ever appended to and
+# no existing config is parsed or mutated, so a repeat run renders byte
+# identical content and a diff is always meaningful.
+# --------------------------------------------------------------------------
+
+MASK_RE = re.compile(r"^(#.*generated:)\s*\S+\s*$", re.M)
+ENTRY_RE = re.compile(r"^\s*(\S+)\s+1;", re.M)
+MANAGED_BANNER = "# Managed by nginx-blocklist. Do not edit by hand."
+
+
+def clean_comment(text):
+    """Make operator/alert text safe to sit in a trailing config comment.
+
+    A `#` comment runs to end of line, so the only thing that can escape it is
+    a newline. Control characters are dropped as well, to keep the generated
+    file readable when a reason arrives from an alert payload.
+    """
+    if not text:
+        return ""
+    flat = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text))
+    return re.sub(r"\s+", " ", flat).strip()[:120]
+
+
+def generate_wrapper(entries_path=None, generated_at=None):
+    """The geo block. Changes only if the entries path changes."""
+    entries_path = entries_path or ENTRIES_PATH
+    lines = [
+        MANAGED_BANNER,
+        "# generated: %s" % iso(generated_at or utcnow()),
+        "#",
+        "# geo keys on $remote_addr. Behind a proxy or CDN that means the",
+        "# proxy's address unless real_ip is configured -- see `nginx-blocklist check`.",
+        "",
+        "geo $%s {" % GEO_VAR,
+        "    default 0;",
+        "    include %s;" % entries_path,
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def generate_snippet(generated_at=None):
+    """The enforcement snippet, included into each server block."""
+    lines = [
+        MANAGED_BANNER,
+        "# generated: %s" % iso(generated_at or utcnow()),
+        "#",
+        "# Include this inside a `server { ... }` block:  include %s;" % SNIPPET_PATH,
+        "# `return` is one of the two uses of `if` that are safe in server",
+        "# context; nothing else belongs in this block.",
+        "",
+        "if ($%s) {" % GEO_VAR,
+        "    return %d;" % BLOCK_STATUS,
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def generate_entries(entries, generated_at=None):
+    """Render the geo include file from state.
+
+    `entries` maps CIDR -> metadata dict. The file is always written with a
+    header even when empty: nginx refuses to start if the included file is
+    missing, so `flush` empties it rather than removing it.
+    """
+    generated_at = generated_at or utcnow()
+    lines = [
+        MANAGED_BANNER,
+        "# Included inside `geo $%s` from %s." % (GEO_VAR, CONF_PATH),
+        "# entries: %d  generated: %s" % (len(entries), iso(generated_at)),
+        "",
+    ]
+    for cidr in sort_networks(entries.keys()):
+        meta = entries.get(cidr) or {}
+        notes = []
+        if meta.get("added"):
+            notes.append("added=%s" % meta["added"])
+        if meta.get("expires"):
+            notes.append("expires=%s" % meta["expires"])
+        if meta.get("source"):
+            notes.append("source=%s" % clean_comment(meta["source"]))
+        if meta.get("reason"):
+            notes.append("reason=%s" % clean_comment(meta["reason"]))
+        comment = ("  # " + " ".join(notes)) if notes else ""
+        lines.append("%-18s 1;%s" % (cidr, comment))
+    return "\n".join(lines) + "\n"
+
+
+def mask_generated(text):
+    """Blank the generated: timestamps so two renderings compare equal."""
+    return MASK_RE.sub(r"\1 -", text or "")
+
+
+def same_config(a, b):
+    return mask_generated(a) == mask_generated(b)
+
+
+def parse_entries(text):
+    """Recover the blocked networks from a generated entries file."""
+    found = []
+    for token in ENTRY_RE.findall(text or ""):
+        if token.startswith("#"):
+            continue
+        try:
+            found.append(str(ipaddress.ip_network(token, strict=False)))
+        except ValueError:
+            continue
+    return found
+
+
+# --------------------------------------------------------------------------
+# State
+#
+# State is a cache with metadata the config file cannot carry losslessly
+# (expiry, reason, source). It is never allowed to be the reason the tool
+# fails: a missing or corrupt file falls back to parsing the entries file.
+# --------------------------------------------------------------------------
+
+def default_state():
+    return {
+        "entries": {},
+        "last_change": None,
+        "last_reload": None,
+        # Second-resolution ISO is what `status` shows, but the reload
+        # interval needs sub-second accuracy or it under-waits by up to 1s.
+        "last_reload_epoch": None,
+        "reload_count": 0,
+        # True when the entries file on disk is ahead of the running nginx,
+        # which is exactly what --defer produces.
+        "pending_reload": False,
+    }
+
+
+def read_text(path):
+    try:
+        with open(path, "r") as handle:
+            return handle.read()
+    except IOError as exc:
+        if exc.errno in (errno.ENOENT, errno.EACCES):
+            return None
+        raise
+
+
+def load_state():
+    state = default_state()
+    recovered = False
+    try:
+        with open(STATE_PATH, "r") as handle:
+            raw = json.load(handle)
+    except (IOError, OSError, ValueError):
+        raw = None
+
+    if isinstance(raw, dict):
+        for key in state:
+            if key in raw:
+                state[key] = raw[key]
+    else:
+        recovered = True
+
+    if not isinstance(state["entries"], dict):
+        recovered = True
+        state["entries"] = {}
+    if not isinstance(state["reload_count"], int) or state["reload_count"] < 0:
+        state["reload_count"] = 0
+    if not isinstance(state.get("last_reload_epoch"), (int, float)):
+        state["last_reload_epoch"] = None
+    state["pending_reload"] = bool(state["pending_reload"])
+
+    clean = {}
+    for key, meta in state["entries"].items():
+        try:
+            cidr = str(ipaddress.ip_network(str(key), strict=False))
+        except ValueError:
+            continue
+        if not isinstance(meta, dict):
+            meta = {}
+        clean[cidr] = {
+            "added": meta.get("added"),
+            "expires": meta.get("expires"),
+            "reason": meta.get("reason") or "",
+            "source": meta.get("source") or "",
+        }
+    state["entries"] = clean
+
+    if recovered:
+        # The entries file is the only other place the block list exists, so
+        # rebuild from it. Metadata is lost; the blocks themselves are not.
+        for cidr in parse_entries(read_text(ENTRIES_PATH)):
+            state["entries"].setdefault(
+                cidr,
+                {"added": None, "expires": None, "reason": "", "source": "recovered"},
+            )
+
+    state["_recovered"] = recovered
+    return state
+
+
+def save_state(state):
+    ensure_dirs()
+    payload = {k: v for k, v in state.items() if not k.startswith("_")}
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(tmp, STATE_PATH)
+
+
+def ensure_dirs():
+    for path in (STATE_DIR, BACKUP_DIR):
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError as exc:
+            raise ToolError("cannot create %s: %s" % (path, exc), EXIT_USAGE)
+
+
+def expired_entries(entries, now=None):
+    now = now or utcnow()
+    out = []
+    for cidr, meta in entries.items():
+        when = parse_iso((meta or {}).get("expires"))
+        if when is not None and when <= now:
+            out.append(cidr)
+    return sort_networks(out)
+
+
+# --------------------------------------------------------------------------
+# nginx interaction
+# --------------------------------------------------------------------------
+
+def run(cmd, timeout=30):
+    """Run a command, returning (returncode, combined output)."""
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout
+        )
+    except FileNotFoundError:
+        raise ToolError(
+            "command not found (looked for %r)." % cmd[0], EXIT_NO_NGINX
+        )
+    except subprocess.TimeoutExpired:
+        raise ToolError("%s timed out after %ss" % (" ".join(cmd), timeout), EXIT_NO_NGINX)
+    return proc.returncode, proc.stdout.decode("utf-8", "replace")
+
+
+def run_soft(cmd, timeout=30):
+    """run() that reports failure instead of raising, for optional probes."""
+    try:
+        return run(cmd, timeout)
+    except ToolError:
+        return 127, ""
+
+
+def nginx_cmd(*args):
+    return [NGINX_BIN] + NGINX_ARGS + list(args)
+
+
+def nginx_available():
+    return shutil.which(NGINX_BIN) is not None or os.path.isfile(NGINX_BIN)
+
+
+def nginx_test():
+    return run(nginx_cmd("-t"))
+
+
+def nginx_dump():
+    return run(nginx_cmd("-T"))
+
+
+def nginx_reload():
+    return run(nginx_cmd("-s", "reload"))
+
+
+def nginx_running():
+    """True if a master process is alive."""
+    code, _ = run_soft(["pgrep", "-x", "-f", "nginx: master process.*"], timeout=10)
+    if code == 0:
+        return True
+    code, out = run_soft(["ps", "-eo", "cmd"], timeout=10)
+    return code == 0 and "nginx: master process" in out
+
+
+def require_root():
+    if os.geteuid() != 0 and not SKIP_ROOT_CHECK:
+        raise ToolError(
+            "must run as root: this writes to %s and reloads nginx." % ENTRIES_PATH,
+            EXIT_NOT_ROOT,
+        )
+
+
+def require_nginx():
+    if not nginx_available():
+        raise ToolError(
+            "nginx not found on PATH (%s). Install it, or set "
+            "NGINX_BLOCKLIST_NGINX_BIN." % NGINX_BIN,
+            EXIT_NO_NGINX,
+        )
+
+
+def validate_standalone(wrapper_text, entries_text, snippet_text=None):
+    """Syntax-check the candidate in a synthetic http context.
+
+    Used by --dry-run, which must change nothing: the real files are never
+    touched. This validates everything we generate, but by construction cannot
+    see interactions with the rest of the server's configuration -- the
+    authoritative check is the write/validate/rollback cycle in commit().
+    """
+    tmpdir = tempfile.mkdtemp(prefix="nginx-blocklist-check.")
+    try:
+        entries = os.path.join(tmpdir, "blocked_ips.conf")
+        with open(entries, "w") as handle:
+            handle.write(entries_text)
+        # Re-point the include at the temporary copy; everything else about the
+        # wrapper is validated as it will be written.
+        wrapper = os.path.join(tmpdir, "blocklist.conf")
+        with open(wrapper, "w") as handle:
+            handle.write(re.sub(r"^(\s*include\s+)\S+;\s*$",
+                                r"\1%s;" % entries.replace("\\", "\\\\"),
+                                wrapper_text, flags=re.M))
+        server = ""
+        if snippet_text is not None:
+            snippet = os.path.join(tmpdir, "snippet.conf")
+            with open(snippet, "w") as handle:
+                handle.write(snippet_text)
+            # A server block with no listen directive is never bound, so the
+            # snippet is parsed in its real context without claiming a port.
+            server = "    server { server_name blocklist.invalid; include %s; }\n" % snippet
+        main = os.path.join(tmpdir, "nginx.conf")
+        with open(main, "w") as handle:
+            handle.write(
+                "daemon off;\n"
+                "pid %(d)s/nginx.pid;\n"
+                "error_log %(d)s/error.log emerg;\n"
+                "events { worker_connections 64; }\n"
+                "http {\n"
+                "    access_log off;\n"
+                "    client_body_temp_path %(d)s/cbt;\n"
+                "    proxy_temp_path %(d)s/pt;\n"
+                "    fastcgi_temp_path %(d)s/ft;\n"
+                "    uwsgi_temp_path %(d)s/ut;\n"
+                "    scgi_temp_path %(d)s/st;\n"
+                "    include %(w)s;\n"
+                "%(s)s"
+                "}\n" % {"d": tmpdir, "w": wrapper, "s": server}
+            )
+        return run([NGINX_BIN, "-t", "-c", main, "-p", tmpdir,
+                    "-e", os.path.join(tmpdir, "error.log")])
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def config_was_read(dump_text, path):
+    """Did nginx actually read `path`? True / False / None if we cannot tell.
+
+    `nginx -T` lists every file it read as a `# configuration file <path>`
+    header. Verified against nginx 1.30.4: this includes files pulled in by
+    `include` *inside* a geo block, so the entries file shows up too.
+    """
+    if not dump_text:
+        return None
+    return ("# configuration file %s" % path) in dump_text
+
+
+ENFORCE_RE = re.compile(r"if\s*\(\s*\$%s\s*\)" % re.escape(GEO_VAR))
+
+
+def enforcement_present(dump_text):
+    """Is anything in the running config actually acting on the variable?"""
+    if not dump_text:
+        return None
+    return bool(ENFORCE_RE.search(dump_text))
+
+
+DUMP_FILE_RE = re.compile(r"^# configuration file (\S+?):$", re.M)
+
+
+def split_dump(dump_text):
+    """`nginx -T` output as [(path, body)]. Files are dumped whole, not inlined."""
+    sections = []
+    matches = list(DUMP_FILE_RE.finditer(dump_text or ""))
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(dump_text)
+        sections.append((match.group(1), dump_text[match.end():end]))
+    return sections
+
+
+def enforcement_coverage(dump_text):
+    """Which server blocks enforce the blocklist, and which do not.
+
+    Returns (covered, uncovered) lists of "path:line". A vhost added after
+    `setup --enforce` ran is the case this catches: enforcement is present
+    somewhere, so the blunt present/absent check is happy, while the new site
+    quietly serves blocked addresses as normal.
+    """
+    covered, uncovered = [], []
+    prefix = nginx_prefix()
+    stream_files = stream_config_files(dump_text)
+    for path, body in split_dump(dump_text):
+        if path in stream_files:
+            continue
+        for name, open_at, close_at, _depth, context in scan_blocks(body):
+            # An included vhost file holds `server` at its own top level; only
+            # `stream` servers are the wrong kind, and `if` is invalid there.
+            if name != "server" or "stream" in context:
+                continue
+            # A section body opens with the newline that ended the
+            # `# configuration file ...:` header, so counting newlines up to
+            # the brace already yields the file's own line number.
+            where = "%s:%d" % (path, max(1, body.count("\n", 0, open_at)))
+            if block_enforces(body[open_at:close_at], prefix):
+                covered.append(where)
+            else:
+                uncovered.append(where)
+    return covered, uncovered
+
+
+INCLUDE_RE = re.compile(r"^\s*include\s+([^;]+);", re.M)
+
+
+def block_enforces(block_text, prefix):
+    """Does this server block act on the variable, directly or via include?
+
+    `nginx -T` dumps an included file as its own section rather than inlining
+    it, so a block that does the normal thing -- `include <snippet>;` -- shows
+    no `if ($bad_client)` of its own. Both spellings count, and so does a glob
+    that happens to cover the snippet.
+    """
+    if ENFORCE_RE.search(block_text):
+        return True
+    for match in INCLUDE_RE.finditer(block_text):
+        pattern = match.group(1).strip().strip("\"'")
+        if not os.path.isabs(pattern):
+            pattern = os.path.join(prefix, pattern)
+        if fnmatch.fnmatch(SNIPPET_PATH, pattern):
+            return True
+    return False
+
+
+def conflicting_declarations():
+    """Other conf.d files that declare our geo variable.
+
+    nginx refuses to start on a duplicate variable declaration, so a stray
+    hand-written file is worth surfacing before we hand nginx a config it will
+    reject.
+    """
+    conf_dir = os.path.dirname(CONF_PATH)
+    hits = []
+    pattern = re.compile(r"geo\s+(\S+\s+)?\$%s\s*\{" % re.escape(GEO_VAR))
+    try:
+        names = sorted(os.listdir(conf_dir))
+    except OSError:
+        return hits
+    for name in names:
+        path = os.path.join(conf_dir, name)
+        if path == CONF_PATH or not name.endswith(".conf"):
+            continue
+        body = read_text(path)
+        if body and pattern.search(body):
+            hits.append(path)
+    return hits
+
+
+# --------------------------------------------------------------------------
+# Safety: addresses we refuse to block without --force
+# --------------------------------------------------------------------------
+
+def local_addresses():
+    """Addresses configured on this host's interfaces."""
+    found = set()
+    code, output = run_soft(["ip", "-o", "addr", "show"], timeout=10)
+    if code == 0 and output:
+        for match in re.finditer(r"\binet6?\s+(\S+?)(?:/\d+)?\s", output):
+            found.add(match.group(1))
+    if not found:
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None):
+                found.add(info[4][0].split("%")[0])
+        except (socket.gaierror, OSError):
+            pass
+    clean = set()
+    for addr in found:
+        try:
+            clean.add(str(ipaddress.ip_network(addr.split("%")[0], strict=False)))
+        except ValueError:
+            continue
+    return clean
+
+
+def ssh_peer():
+    """The address on the other end of the current SSH session, if any."""
+    for name in ("SSH_CLIENT", "SSH_CONNECTION"):
+        value = os.environ.get(name, "").split()
+        if value:
+            try:
+                return str(ipaddress.ip_network(value[0], strict=False))
+            except ValueError:
+                continue
+    return None
+
+
+def never_block_file_entries():
+    body = read_text(NEVER_BLOCK_PATH)
+    found = []
+    for line in (body or "").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        try:
+            found.append(str(ipaddress.ip_network(line, strict=False)))
+        except ValueError:
+            continue
+    return found
+
+
+def protected_networks(dump_text=""):
+    """[(network, why)] that must not be blocked without --force."""
+    protected = [
+        ("127.0.0.0/8", "loopback"),
+        ("::1/128", "loopback"),
+    ]
+    for addr in sorted(local_addresses()):
+        protected.append((addr, "an address of this host"))
+    peer = ssh_peer()
+    if peer:
+        protected.append((peer, "the peer of your current SSH session"))
+    # Blocking a trusted proxy blocks every client behind it at once. This is
+    # the single most destructive thing this tool can be asked to do.
+    for match in re.finditer(r"^\s*set_real_ip_from\s+([^;]+);", dump_text or "", re.M):
+        token = match.group(1).strip().strip("\"'")
+        try:
+            protected.append((str(ipaddress.ip_network(token, strict=False)),
+                              "a trusted proxy (set_real_ip_from): blocking it "
+                              "blocks every client behind it"))
+        except ValueError:
+            continue
+    for cidr in never_block_file_entries():
+        protected.append((cidr, "listed in %s" % NEVER_BLOCK_PATH))
+    return protected
+
+
+def safety_findings(cidr, dump_text=""):
+    """Reasons `cidr` looks dangerous to block. Empty list means it is fine."""
+    net = net_of(cidr)
+    reasons = []
+    for other, why in protected_networks(dump_text):
+        candidate = net_of(other)
+        if candidate.version == net.version and net.overlaps(candidate):
+            reasons.append("%s overlaps %s, which is %s" % (cidr, other, why))
+    limit = BROAD_V4_PREFIX if net.version == 4 else BROAD_V6_PREFIX
+    if net.prefixlen < limit:
+        reasons.append(
+            "%s covers %s addresses (anything looser than /%d needs --force)"
+            % (cidr, format(net.num_addresses, ","), limit)
+        )
+    return reasons
+
+
+# --------------------------------------------------------------------------
+# Backups and the validate-then-commit cycle
+# --------------------------------------------------------------------------
+
+def backup_existing(paths):
+    """Copy the current files aside. Returns {path: backup path or None}."""
+    ensure_dirs()
+    stamp = utcnow().strftime("%Y%m%dT%H%M%SZ")
+    directory = os.path.join(BACKUP_DIR, stamp)
+    suffix = 1
+    while os.path.exists(directory):
+        directory = os.path.join(BACKUP_DIR, "%s-%d" % (stamp, suffix))
+        suffix += 1
+    os.makedirs(directory)
+    saved = {}
+    for path in paths:
+        if os.path.isfile(path):
+            copy = os.path.join(directory, os.path.basename(path))
+            shutil.copy2(path, copy)
+            saved[path] = copy
+        else:
+            saved[path] = None
+    return saved
+
+
+def prune_backups(keep=BACKUP_KEEP):
+    try:
+        names = sorted(
+            (n for n in os.listdir(BACKUP_DIR)
+             if os.path.isdir(os.path.join(BACKUP_DIR, n))),
+            reverse=True,
+        )
+    except OSError:
+        return []
+    removed = []
+    for name in names[keep:]:
+        shutil.rmtree(os.path.join(BACKUP_DIR, name), ignore_errors=True)
+        removed.append(name)
+    return removed
+
+
+def write_atomic(path, text):
+    """Replace `path` with `text`, atomically, following symlinks.
+
+    Following the link matters: on Debian and Ubuntu every entry in
+    sites-enabled is a symlink into sites-available, and `os.replace` onto the
+    link *replaces the link itself* with a regular file. The real config in
+    sites-available would be left stale and untouched, the enable/disable
+    convention silently broken, and the next edit to sites-available would
+    appear to do nothing. Resolve first, and write the file the operator
+    actually maintains.
+
+    The existing file's mode and ownership are preserved for the same reason:
+    these are files we did not create.
+    """
+    target = os.path.realpath(path)
+    directory = os.path.dirname(target) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".nginx-blocklist.", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        try:
+            existing = os.stat(target)
+        except OSError:
+            os.chmod(tmp, 0o644)
+        else:
+            os.chmod(tmp, stat.S_IMODE(existing.st_mode))
+            try:
+                os.chown(tmp, existing.st_uid, existing.st_gid)
+            except (OSError, AttributeError):
+                # Not root, or a filesystem without ownership. The mode is the
+                # part that matters for nginx being able to read the file.
+                pass
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def restore(saved):
+    """Put the previous files back (or remove ours where there were none)."""
+    for path, backup in saved.items():
+        if backup is None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        else:
+            # realpath for the same reason write_atomic resolves it: restoring
+            # onto a sites-enabled symlink must put the content back in
+            # sites-available, not turn the link into a regular file.
+            shutil.copy2(backup, os.path.realpath(path))
+    return nginx_test()
+
+
+def commit(files):
+    """Back up, write, validate, and roll back on failure.
+
+    `files` maps path -> text. A failed `nginx -t` must never reach a reload,
+    and the filesystem must be left exactly as it was found.
+    """
+    saved = backup_existing(list(files))
+    for path, text in files.items():
+        write_atomic(path, text)
+    code, output = nginx_test()
+    if code == 0:
+        prune_backups()
+        return output, saved
+
+    recheck_code, recheck_output = restore(saved)
+    detail = {
+        "nginx_t": output.strip(),
+        "rolled_back": {k: v for k, v in saved.items()},
+        "restore_verified": recheck_code == 0,
+        "restore_nginx_t": recheck_output.strip(),
+    }
+    if recheck_code != 0:
+        raise ToolError(
+            "nginx -t failed and the restored configuration ALSO fails nginx -t. "
+            "nginx was not reloaded; the running workers are unaffected, but "
+            "%s needs manual attention." % ENTRIES_PATH,
+            EXIT_VALIDATION,
+            detail,
+        )
+    raise ToolError(
+        "nginx -t rejected the generated configuration; rolled back, not reloaded.",
+        EXIT_VALIDATION,
+        detail,
+    )
+
+
+class Lock:
+    """Advisory lock so two concurrent runs cannot interleave write+validate."""
+
+    def __init__(self, path=LOCK_PATH):
+        self.path = path
+        self.handle = None
+
+    def __enter__(self):
+        try:
+            ensure_dirs()
+            self.handle = open(self.path, "w")
+            fcntl.flock(self.handle, fcntl.LOCK_EX)
+        except (IOError, OSError, ToolError):
+            self.handle = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.handle is not None:
+            try:
+                fcntl.flock(self.handle, fcntl.LOCK_UN)
+                self.handle.close()
+            except (IOError, OSError):
+                pass
+        return False
+
+
+def wait_for_reload_window(state, interval, force, out):
+    """Sleep out the remainder of the minimum reload interval.
+
+    Old workers persist until their connections close, so rapid reloads pile up
+    shutting-down processes. An alert storm is exactly that case -- see --defer
+    for the way to avoid paying a reload per blocked address at all.
+    """
+    if force or interval <= 0:
+        return 0.0
+    epoch = state.get("last_reload_epoch")
+    if isinstance(epoch, (int, float)):
+        elapsed = time.time() - float(epoch)
+    else:
+        last = parse_iso(state.get("last_reload"))
+        if last is None:
+            return 0.0
+        elapsed = (utcnow() - last).total_seconds()
+    if elapsed < 0:
+        return 0.0
+    remaining = interval - elapsed
+    if remaining <= 0:
+        return 0.0
+    remaining = min(remaining, interval)
+    out.say("Waiting %.1fs for the minimum reload interval (%gs). "
+            "Use --force to skip, or --defer to batch." % (remaining, interval))
+    time.sleep(remaining)
+    return remaining
+
+
+# --------------------------------------------------------------------------
+# The apply path, shared by add/remove/flush/prune/apply
+# --------------------------------------------------------------------------
+
+def require_setup():
+    """Refuse to operate until the geo wrapper exists.
+
+    Creating it here would leave a half-configured system: the wrapper without
+    the enforcement snippet blocks nothing, and that is precisely the silent
+    failure `setup` and `check` exist to prevent.
+    """
+    if not os.path.isfile(CONF_PATH):
+        raise ToolError(
+            "%s does not exist. Run `nginx-blocklist setup` first." % CONF_PATH,
+            EXIT_USAGE,
+        )
+
+
+def apply_change(args, out, entries, action, payload=None):
+    """Generate, diff, validate, commit and reload. The single mutation path."""
+    require_nginx()
+    require_setup()
+    state = load_state()
+    defer = bool(getattr(args, "defer", False))
+
+    current = read_text(ENTRIES_PATH) or ""
+    candidate = generate_entries(entries)
+    diff = "".join(difflib.unified_diff(
+        current.splitlines(keepends=True),
+        candidate.splitlines(keepends=True),
+        fromfile=ENTRIES_PATH + " (current)",
+        tofile=ENTRIES_PATH + " (candidate)",
+    ))
+
+    result = {
+        "action": action,
+        "blocked": sort_networks(entries.keys()),
+        "count": len(entries),
+        "changed": False,
+        "reloaded": False,
+        "deferred": defer,
+        "dry_run": bool(args.dry_run),
+        "diff": diff,
+    }
+    result.update(payload or {})
+
+    unchanged = current and same_config(current, candidate)
+    if unchanged and not state.get("pending_reload"):
+        result["reason"] = "already in effect"
+        out.say("No change: %d address%s blocked."
+                % (len(entries), "" if len(entries) == 1 else "es"))
+        if not args.dry_run and (os.geteuid() == 0 or SKIP_ROOT_CHECK):
+            # Keep the metadata cache honest even when the file needed no change.
+            state["entries"] = entries
+            try:
+                save_state(state)
+            except ToolError:
+                pass
+        out.emit(result)
+        return EXIT_OK
+
+    if args.dry_run:
+        code, output = validate_standalone(
+            read_text(CONF_PATH) or generate_wrapper(), candidate, generate_snippet()
+        )
+        conflicts = conflicting_declarations()
+        result["nginx_t_exit"] = code
+        result["nginx_t"] = output.strip()
+        result["validated"] = code == 0
+        result["conflicts"] = conflicts
+        out.say(diff if diff else "(no change)")
+        out.say("")
+        out.say("nginx -t (candidate, standalone): %s"
+                % ("ok" if code == 0 else "FAILED"))
+        for line in output.strip().splitlines():
+            out.say("  " + line)
+        if conflicts:
+            out.say("")
+            out.say("WARNING: $%s is also declared in: %s"
+                    % (GEO_VAR, ", ".join(conflicts)))
+        out.say("")
+        out.say("Dry run: nothing was written and nginx was not reloaded.")
+        out.emit(result)
+        return EXIT_OK if code == 0 else EXIT_VALIDATION
+
+    require_root()
+
+    if not defer and not nginx_running():
+        raise ToolError(
+            "nginx does not appear to be running; refusing to change the "
+            "configuration when the reload cannot be delivered. Use --defer to "
+            "stage the change for the next reload.",
+            EXIT_NO_NGINX,
+        )
+
+    with Lock():
+        waited = 0.0
+        if not defer:
+            waited = wait_for_reload_window(
+                state, args.reload_interval, args.force, out
+            )
+
+        if not unchanged:
+            test_output, saved = commit({ENTRIES_PATH: candidate})
+            result["changed"] = True
+            result["nginx_t"] = test_output.strip()
+        else:
+            saved = {}
+            result["changed"] = False
+
+        now = utcnow()
+        state["entries"] = entries
+        state["last_change"] = iso(now)
+
+        if defer:
+            state["pending_reload"] = True
+            save_state(state)
+            out.say("%s updated; nginx was NOT reloaded (--defer). "
+                    "Run `nginx-blocklist apply` to make it live." % ENTRIES_PATH)
+            result["pending_reload"] = True
+            out.emit(result)
+            return EXIT_OK
+
+        # `nginx -t` passing only means the files are valid -- not that nginx
+        # reads them. Without the conf.d include the geo block is inert and we
+        # would reload happily while blocking nothing.
+        dump_code, dump_text = nginx_dump()
+        dump_text = dump_text if dump_code == 0 else ""
+        included = config_was_read(dump_text, CONF_PATH)
+        if included is False:
+            restore(saved)
+            raise ToolError(
+                "%s is not read by the running nginx, so nothing would be "
+                "blocked. Run `nginx-blocklist setup`, then retry. Nothing was "
+                "changed." % CONF_PATH,
+                EXIT_NO_NGINX,
+            )
+        enforcing = enforcement_present(dump_text)
+        if enforcing is False and not args.force:
+            restore(saved)
+            raise ToolError(
+                "no server block acts on $%s, so blocked addresses would still "
+                "be served normally. Run `nginx-blocklist setup --enforce`, add "
+                "`include %s;` to your server blocks by hand, or re-run with "
+                "--force. Nothing was changed." % (GEO_VAR, SNIPPET_PATH),
+                EXIT_NO_NGINX,
+            )
+        result["enforcement_present"] = enforcing
+        result["waited_seconds"] = round(waited, 2)
+
+        code, reload_output = nginx_reload()
+        if code != 0:
+            result["reload_error"] = reload_output.strip()
+            raise ToolError(
+                "nginx -t passed but `nginx -s reload` failed. The new list is "
+                "on disk at %s; the running workers still have the previous "
+                "one." % ENTRIES_PATH,
+                EXIT_VALIDATION,
+                {"reload_output": reload_output.strip()},
+            )
+
+        state["last_reload"] = iso(now)
+        state["last_reload_epoch"] = time.time()
+        state["reload_count"] = int(state.get("reload_count") or 0) + 1
+        state["pending_reload"] = False
+        save_state(state)
+
+    result["reloaded"] = True
+    result["reload_count"] = state["reload_count"]
+    out.say("%d address%s blocked with %d. Reloaded."
+            % (len(entries), "" if len(entries) == 1 else "es", BLOCK_STATUS))
+    out.emit(result)
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+def cmd_add(args, out):
+    state = load_state()
+    entries = dict(state["entries"])
+    now = utcnow()
+
+    expires = None
+    if args.ttl:
+        expires = iso(now + datetime.timedelta(seconds=parse_duration(args.ttl)))
+
+    dump_text = ""
+    if not args.force:
+        # Only needed for the trusted-proxy check, and only when the guard is
+        # actually going to run.
+        code, dump_text = run_soft(nginx_cmd("-T"))
+        dump_text = dump_text if code == 0 else ""
+
+    added, updated, warnings = [], [], []
+    for raw in args.address:
+        cidr = normalise_cidr(raw)
+        reasons = safety_findings(cidr, dump_text)
+        if reasons:
+            if not args.force:
+                raise ToolError(
+                    "refusing to block %s: %s. Re-run with --force if you are "
+                    "certain." % (cidr, "; ".join(reasons)),
+                    EXIT_USAGE,
+                    {"address": cidr, "reasons": reasons},
+                )
+            for reason in reasons:
+                warnings.append(reason)
+                out.warn("WARNING: %s (forced)" % reason)
+
+        if cidr in entries:
+            updated.append(cidr)
+        else:
+            added.append(cidr)
+        entries[cidr] = {
+            "added": entries.get(cidr, {}).get("added") or iso(now),
+            "expires": expires,
+            "reason": clean_comment(args.reason),
+            "source": clean_comment(args.source),
+        }
+
+    for cidr in added:
+        out.say("+ %s%s" % (cidr, "  ttl=%s" % human_duration(
+            parse_duration(args.ttl)) if args.ttl else "  (permanent)"))
+    for cidr in updated:
+        out.say("~ %s (already blocked; metadata refreshed)" % cidr)
+
+    return apply_change(args, out, entries, "add", {
+        "added": added, "updated": updated, "warnings": warnings,
+        "expires": expires,
+    })
+
+
+def cmd_remove(args, out):
+    state = load_state()
+    entries = dict(state["entries"])
+    removed, missing = [], []
+    for raw in args.address:
+        cidr = normalise_cidr(raw)
+        if cidr in entries:
+            del entries[cidr]
+            removed.append(cidr)
+            out.say("- %s" % cidr)
+        else:
+            missing.append(cidr)
+            out.say("%s is not blocked; nothing to do." % cidr)
+
+    if not removed:
+        out.emit({"action": "remove", "removed": [], "missing": missing,
+                  "changed": False, "reason": "not present",
+                  "blocked": sort_networks(entries.keys()),
+                  "count": len(entries)})
+        return EXIT_OK
+
+    return apply_change(args, out, entries, "remove",
+                        {"removed": removed, "missing": missing})
+
+
+def cmd_flush(args, out):
+    state = load_state()
+    if not state["entries"]:
+        out.say("Blocklist is already empty.")
+        out.emit({"action": "flush", "changed": False, "count": 0,
+                  "reason": "already empty"})
+        return EXIT_OK
+    if not (args.yes or args.force or args.dry_run):
+        raise ToolError(
+            "flush removes all %d entries. Re-run with --yes."
+            % len(state["entries"]),
+            EXIT_USAGE,
+        )
+    removed = sort_networks(state["entries"].keys())
+    out.say("Removing all %d entries." % len(removed))
+    return apply_change(args, out, {}, "flush", {"removed": removed})
+
+
+def cmd_prune(args, out):
+    state = load_state()
+    now = utcnow()
+    expired = expired_entries(state["entries"], now)
+    if not expired:
+        out.say("Nothing has expired.")
+        out.emit({"action": "prune", "changed": False, "expired": [],
+                  "count": len(state["entries"])})
+        return EXIT_OK
+    entries = {k: v for k, v in state["entries"].items() if k not in expired}
+    for cidr in expired:
+        out.say("- %s (expired)" % cidr)
+    return apply_change(args, out, entries, "prune", {"expired": expired})
+
+
+def cmd_apply(args, out):
+    """Reload if the file on disk is ahead of the running nginx.
+
+    The companion to --defer, and the repair for drift after a hand edit.
+    """
+    state = load_state()
+    current = read_text(ENTRIES_PATH)
+    candidate = generate_entries(state["entries"])
+    pending = bool(state.get("pending_reload"))
+    drifted = current is None or not same_config(current, candidate)
+
+    if not pending and not drifted:
+        out.say("Nothing pending: %d address%s blocked and live."
+                % (len(state["entries"]),
+                   "" if len(state["entries"]) == 1 else "es"))
+        out.emit({"action": "apply", "changed": False, "reloaded": False,
+                  "count": len(state["entries"]), "reason": "nothing pending"})
+        return EXIT_OK
+
+    # Clear the flag first so apply_change sees a plain state and takes the
+    # normal write/validate/reload path even when the file already matches.
+    if pending:
+        state["pending_reload"] = False
+        if os.geteuid() == 0 or SKIP_ROOT_CHECK:
+            try:
+                save_state(state)
+            except ToolError:
+                pass
+    args.defer = False
+    return apply_change(args, out, state["entries"], "apply",
+                        {"was_pending": pending, "drifted": drifted})
+
+
+def cmd_list(args, out):
+    state = load_state()
+    now = utcnow()
+    rows = []
+    for cidr in sort_networks(state["entries"].keys()):
+        meta = state["entries"][cidr]
+        expires = parse_iso(meta.get("expires"))
+        rows.append({
+            "network": cidr,
+            "added": meta.get("added"),
+            "expires": meta.get("expires"),
+            "remaining": (int((expires - now).total_seconds())
+                          if expires else None),
+            "expired": bool(expires and expires <= now),
+            "source": meta.get("source") or "",
+            "reason": meta.get("reason") or "",
+        })
+
+    if args.expired:
+        rows = [r for r in rows if r["expired"]]
+
+    if not rows:
+        out.say("(no entries)")
+    else:
+        out.say("%-20s %-21s %-10s %-10s %s"
+                % ("NETWORK", "ADDED", "EXPIRES", "SOURCE", "REASON"))
+        for row in rows:
+            if row["expires"] is None:
+                expires = "never"
+            elif row["expired"]:
+                expires = "EXPIRED"
+            else:
+                expires = "in " + human_duration(row["remaining"])
+            out.say("%-20s %-21s %-10s %-10s %s"
+                    % (row["network"], row["added"] or "unknown", expires,
+                       (row["source"] or "-")[:10], row["reason"] or "-"))
+    out.emit({"entries": rows, "count": len(rows)})
+    return EXIT_OK
+
+
+def cmd_test(args, out):
+    """Is this address blocked, and by which entry?
+
+    Answers from state rather than by sending a request, so it works for an
+    address that is not yours and without touching the live server.
+    """
+    try:
+        target = ipaddress.ip_address(args.address.strip())
+    except ValueError:
+        raise ToolError("not a valid IP address: %s" % args.address, EXIT_USAGE)
+
+    state = load_state()
+    now = utcnow()
+    matches = []
+    for cidr in sort_networks(state["entries"].keys()):
+        net = net_of(cidr)
+        if net.version == target.version and target in net:
+            meta = state["entries"][cidr]
+            expires = parse_iso(meta.get("expires"))
+            matches.append({
+                "network": cidr,
+                "expires": meta.get("expires"),
+                "expired": bool(expires and expires <= now),
+                "reason": meta.get("reason") or "",
+                "source": meta.get("source") or "",
+            })
+
+    live = [m for m in matches if not m["expired"]]
+    if live:
+        out.say("%s is BLOCKED (served %d)." % (target, BLOCK_STATUS))
+        for match in live:
+            out.say("  via %s  expires=%s  source=%s  reason=%s"
+                    % (match["network"], match["expires"] or "never",
+                       match["source"] or "-", match["reason"] or "-"))
+    elif matches:
+        out.say("%s matches an EXPIRED entry; run `nginx-blocklist prune`."
+                % target)
+        for match in matches:
+            out.say("  via %s  expired at %s" % (match["network"], match["expires"]))
+    else:
+        out.say("%s is not blocked." % target)
+
+    out.emit({"address": str(target), "blocked": bool(live), "matches": matches})
+    return EXIT_OK
+
+
+def cmd_status(args, out):
+    state = load_state()
+    entries = state["entries"]
+    now = utcnow()
+    current = read_text(ENTRIES_PATH)
+    expired = expired_entries(entries, now)
+
+    drift = None
+    if not os.path.isfile(CONF_PATH):
+        drift = "%s is missing; run `nginx-blocklist setup`" % CONF_PATH
+    elif current is None:
+        drift = ("%s is missing -- nginx will REFUSE TO START. Run "
+                 "`nginx-blocklist apply`." % ENTRIES_PATH)
+    elif not same_config(current, generate_entries(entries)):
+        on_disk = parse_entries(current)
+        drift = ("%s has %d entries but state has %d; run `nginx-blocklist apply`"
+                 % (ENTRIES_PATH, len(on_disk), len(entries)))
+
+    payload = {
+        "count": len(entries),
+        "expired": expired,
+        "pending_reload": bool(state.get("pending_reload")),
+        "last_change": state["last_change"],
+        "last_reload": state["last_reload"],
+        "reload_count": state["reload_count"],
+        "conf_path": CONF_PATH,
+        "entries_path": ENTRIES_PATH,
+        "snippet_path": SNIPPET_PATH,
+        "state_recovered": state["_recovered"],
+        "drift": drift,
+    }
+    out.say("blocked:      %d" % len(entries))
+    out.say("expired:      %d%s" % (len(expired),
+                                    " (run prune)" if expired else ""))
+    out.say("last change:  %s" % (state["last_change"] or "unknown"))
+    out.say("last reload:  %s" % (state["last_reload"] or "unknown"))
+    out.say("reloads:      %d" % state["reload_count"])
+    out.say("pending:      %s" % ("yes -- run `nginx-blocklist apply`"
+                                  if state.get("pending_reload") else "no"))
+    out.say("entries file: %s" % ENTRIES_PATH)
+    if state["_recovered"]:
+        out.say("note:         state cache was missing or corrupt; "
+                "recovered from %s (metadata lost)" % ENTRIES_PATH)
+    if drift:
+        out.say("WARNING:      %s" % drift)
+    out.emit(payload)
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------
+# setup -- create the generated files and wire them into the config
+# --------------------------------------------------------------------------
+
+def scan_blocks(text):
+    """Yield (name, open_brace_index, close_brace_index, depth, stack).
+
+    A deliberately small scanner rather than a regex: it tracks brace depth and
+    skips comments and quoted strings, which is enough to find `http` and the
+    `server` blocks inside it, and nowhere near enough to justify parsing nginx
+    config in general.
+    """
+    blocks = []
+    stack = []  # (name, open index, tuple of enclosing block names)
+    index = 0
+    token = ""
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "#":
+            while index < length and text[index] != "\n":
+                index += 1
+            continue
+        if char in "\"'":
+            quote = char
+            index += 1
+            while index < length and text[index] != quote:
+                index += 2 if text[index] == "\\" else 1
+            index += 1
+            continue
+        if char == "{":
+            parts = token.split()
+            stack.append((parts[0] if parts else "", index,
+                          tuple(frame[0] for frame in stack)))
+            token = ""
+        elif char == "}":
+            if stack:
+                name, open_at, context = stack.pop()
+                blocks.append((name, open_at, index, len(stack), context))
+            token = ""
+        elif char == ";":
+            token = ""
+        else:
+            token += char
+        index += 1
+    return blocks
+
+
+def http_server_blocks(text):
+    """Offsets just inside each `server {` that can hold `if`/`return`.
+
+    Two shapes count: a `server` nested in the `http` block of a main config,
+    and a `server` at the top level of an included vhost fragment, which is how
+    every file in sites-enabled is written. `stream` blocks also contain
+    `server`, and `if` is invalid there, so those are excluded -- but a
+    *fragment* included from inside `stream { }` looks identical to an http one
+    on its own, which is what stream_config_files() is for.
+    """
+    points = []
+    for name, open_at, _close_at, _depth, context in scan_blocks(text):
+        if name == "server" and "stream" not in context:
+            points.append(open_at + 1)
+    return sorted(points)
+
+
+def stream_config_files(dump_text):
+    """Paths included from inside a `stream { }` block.
+
+    A vhost fragment carries no trace of the context it is included into, so
+    the only way to tell an http fragment from a stream one is to look at the
+    include directives that pulled them in.
+    """
+    prefix = nginx_prefix()
+    patterns = []
+    sections = split_dump(dump_text)
+    for _path, body in sections:
+        for name, open_at, close_at, _depth, context in scan_blocks(body):
+            if not (name == "stream" or "stream" in context):
+                continue
+            for match in INCLUDE_RE.finditer(body[open_at:close_at]):
+                pattern = match.group(1).strip().strip("\"'")
+                if not os.path.isabs(pattern):
+                    pattern = os.path.join(prefix, pattern)
+                patterns.append(pattern)
+    return {path for path, _body in sections
+            if any(fnmatch.fnmatch(path, p) for p in patterns)}
+
+
+def find_http_insert_point(text):
+    """Offset just inside the main `http {` block, or None."""
+    for name, open_at, _close_at, depth, _context in sorted(
+        scan_blocks(text), key=lambda b: b[1]
+    ):
+        if name == "http" and depth == 0:
+            return open_at + 1
+    return None
+
+
+def nginx_prefix():
+    for i, arg in enumerate(NGINX_ARGS):
+        if arg == "-p" and i + 1 < len(NGINX_ARGS):
+            return NGINX_ARGS[i + 1]
+        if arg.startswith("-p") and len(arg) > 2:
+            return arg[2:]
+    _code, version_output = run_soft(nginx_cmd("-V"))
+    match = re.search(r"--prefix=(\S+)", version_output or "")
+    return match.group(1) if match else "/etc/nginx"
+
+
+def main_config_path(dump_text):
+    for i, arg in enumerate(NGINX_ARGS):
+        if arg == "-c" and i + 1 < len(NGINX_ARGS):
+            return NGINX_ARGS[i + 1]
+    match = re.search(r"^# configuration file (\S+?):", dump_text or "", re.M)
+    return match.group(1) if match else os.path.join(nginx_prefix(), "nginx.conf")
+
+
+def dumped_config_files(dump_text):
+    """Every file the running nginx read, in the order it read them."""
+    return re.findall(r"^# configuration file (\S+?):", dump_text or "", re.M)
+
+
+def cmd_setup(args, out):
+    """Create the generated files and wire them into the running config.
+
+    Three steps, each skipped if already satisfied:
+      1. write the entries file, the geo wrapper and the enforcement snippet;
+      2. add `include <conf.d>/*.conf;` to nginx.conf if nothing covers it;
+      3. with --enforce, add `include <snippet>;` to every http server block.
+
+    Step 3 is the one place this tool edits files it did not generate, which is
+    why it is opt-in. Same discipline as every other write: back up, edit,
+    `nginx -t`, restore on failure. nginx is never reloaded here -- an empty
+    blocklist changes nothing, and `add` reloads anyway.
+    """
+    require_nginx()
+    conf_dir = os.path.dirname(CONF_PATH)
+    include_line = "include %s/*.conf;" % conf_dir
+    snippet_line = "include %s;" % SNIPPET_PATH
+
+    dump_code, dump_text = nginx_dump()
+    if dump_code != 0:
+        raise ToolError(
+            "cannot read the running configuration (nginx -T exited %d); "
+            "refusing to edit nginx.conf without knowing what it already "
+            "contains." % dump_code,
+            EXIT_NO_NGINX,
+            {"nginx_T": (dump_text or "").strip()[-2000:]},
+        )
+
+    state = load_state()
+    files = {
+        ENTRIES_PATH: generate_entries(state["entries"]),
+        CONF_PATH: generate_wrapper(),
+        SNIPPET_PATH: generate_snippet(),
+    }
+    planned = {}
+    for path, text in files.items():
+        current = read_text(path)
+        if current is None or not same_config(current, text):
+            planned[path] = text
+
+    main_conf = main_config_path(dump_text)
+
+    # Both steps below can land in the same file (nginx.conf commonly holds the
+    # http block *and* a server block), so edits accumulate: each step reads
+    # back the text the previous one produced rather than the original, and
+    # offsets are recomputed against it.
+    edits = {}  # path -> (original text, candidate text)
+
+    def staged(path):
+        return edits[path][1] if path in edits else read_text(path)
+
+    def stage(path, original, candidate):
+        edits[path] = (edits[path][0] if path in edits else original, candidate)
+
+    # Step 2: the conf.d include.
+    if not (config_was_read(dump_text, CONF_PATH)
+            or re.search(r"^\s*include\s+%s/\*\.conf\s*;" % re.escape(conf_dir),
+                         dump_text, re.M)):
+        original = staged(main_conf)
+        if original is None:
+            raise ToolError("cannot read %s" % main_conf, EXIT_USAGE)
+        point = find_http_insert_point(original)
+        if point is None:
+            raise ToolError(
+                "could not find a top-level `http { ... }` block in %s. Add "
+                "`%s` inside it by hand." % (main_conf, include_line),
+                EXIT_USAGE,
+            )
+        stage(main_conf, original,
+              original[:point]
+              + "\n    # Added by nginx-blocklist setup.\n    "
+              + include_line + "\n"
+              + original[point:])
+
+    # Step 3: the enforcement include, in every http server block of every file
+    # the running nginx reads -- so every enabled vhost, not just the default.
+    # --only narrows that to the files whose path matches a glob.
+    if args.enforce:
+        stream_files = stream_config_files(dump_text)
+        for path in dumped_config_files(dump_text):
+            if path in files or path in stream_files:
+                continue
+            if args.only and not any(fnmatch.fnmatch(path, pattern)
+                                     for pattern in args.only):
+                continue
+            original = staged(path)
+            if original is None or snippet_line in original:
+                continue
+            points = http_server_blocks(original)
+            if not points:
+                continue
+            updated = original
+            # Insert from the back so earlier offsets stay valid.
+            for point in reversed(points):
+                updated = (updated[:point]
+                           + "\n        # Added by nginx-blocklist setup.\n        "
+                           + snippet_line + "\n"
+                           + updated[point:])
+            stage(path, original, updated)
+    elif enforcement_present(dump_text) is False:
+        out.warn("NOTE: no server block acts on $%s yet, so nothing will be "
+                 "blocked. Re-run with --enforce, or add `%s` to your server "
+                 "blocks by hand." % (GEO_VAR, snippet_line))
+
+    payload = {
+        "action": "setup",
+        "nginx_conf": main_conf,
+        "generated": sorted(planned),
+        "edited": sorted(edits),
+        "enforce": bool(args.enforce),
+        "changed": False,
+        "dry_run": bool(args.dry_run),
+    }
+
+    if not planned and not edits:
+        out.say("Everything is already in place; nothing to do.")
+        payload["reason"] = "already configured"
+        out.emit(payload)
+        return EXIT_OK
+
+    diffs = []
+    for path, text in sorted(planned.items()):
+        diffs.append("".join(difflib.unified_diff(
+            (read_text(path) or "").splitlines(keepends=True),
+            text.splitlines(keepends=True),
+            fromfile=path + " (current)", tofile=path + " (candidate)")))
+    for path in sorted(edits):
+        original, candidate = edits[path]
+        diffs.append("".join(difflib.unified_diff(
+            original.splitlines(keepends=True),
+            candidate.splitlines(keepends=True),
+            fromfile=path + " (current)", tofile=path + " (candidate)")))
+    diff = "".join(diffs)
+    payload["diff"] = diff
+
+    if edits:
+        out.say("Files to edit (%d):" % len(edits))
+        for path in sorted(edits):
+            added = edits[path][1].count(snippet_line) - edits[path][0].count(snippet_line)
+            note = "  (+%d server block%s)" % (added, "" if added == 1 else "s") if added else ""
+            link = " -> %s" % os.path.realpath(path) if os.path.islink(path) else ""
+            out.say("  %s%s%s" % (path, link, note))
+        out.say("")
+
+    if args.dry_run:
+        out.say(diff)
+        code, output = validate_standalone(
+            files[CONF_PATH], files[ENTRIES_PATH], files[SNIPPET_PATH]
+        )
+        payload["nginx_t_exit"] = code
+        payload["nginx_t"] = output.strip()
+        out.say("nginx -t (generated files, standalone): %s"
+                % ("ok" if code == 0 else "FAILED"))
+        for line in output.strip().splitlines():
+            out.say("  " + line)
+        out.say("Dry run: nothing was written.")
+        out.emit(payload)
+        return EXIT_OK if code == 0 else EXIT_VALIDATION
+
+    require_root()
+    ensure_dirs()
+    for directory in (conf_dir, os.path.dirname(ENTRIES_PATH),
+                      os.path.dirname(SNIPPET_PATH)):
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as exc:
+            raise ToolError("cannot create %s: %s" % (directory, exc), EXIT_USAGE)
+
+    with Lock():
+        # Order matters on a first install: the entries file must exist before
+        # the geo wrapper that includes it is ever parsed. commit() writes them
+        # all before running nginx -t, so a single commit is safe -- but a
+        # missing entries file is an [emerg], so it is written first regardless.
+        write_order = {}
+        if ENTRIES_PATH in planned:
+            write_order[ENTRIES_PATH] = planned[ENTRIES_PATH]
+        for path, text in planned.items():
+            write_order.setdefault(path, text)
+        for path in sorted(edits):
+            write_order[path] = edits[path][1]
+        test_output, _saved = commit(write_order)
+
+    payload["changed"] = True
+    payload["nginx_t"] = test_output.strip()
+    out.say(diff)
+    out.say("nginx -t passes. nginx was not reloaded; the blocklist is empty "
+            "until you run `nginx-blocklist add`.")
+    if not args.enforce and enforcement_present(dump_text) is False:
+        out.say("")
+        out.say("Enforcement is NOT wired up: add `%s` inside each server block, "
+                "or re-run with --enforce." % snippet_line)
+    out.emit(payload)
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------
+# check -- diagnostics that catch silent misconfiguration
+# --------------------------------------------------------------------------
+
+ACCESS_LOG_SCAN_LINES = 50000
+ACCESS_LOG_STATUS = re.compile(r'"[A-Z]+ [^"]*" (\d{3}) ')
+COMBINED_IP = re.compile(r"^(\S+)")
+
+
+def tail_lines(path, limit):
+    """Read up to `limit` trailing lines without loading the whole file."""
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        raise IOError(str(exc))
+    block = 65536
+    data = b""
+    with open(path, "rb") as handle:
+        pos = size
+        while pos > 0 and data.count(b"\n") <= limit:
+            step = min(block, pos)
+            pos -= step
+            handle.seek(pos)
+            data = handle.read(step) + data
+    return data.decode("utf-8", "replace").splitlines()[-limit:]
+
+
+def check_proxy(dump_text, findings, dump_ok=True):
+    """geo keys on $remote_addr; behind a proxy that is the proxy's address."""
+    has_from = "set_real_ip_from" in (dump_text or "")
+    has_header = "real_ip_header" in (dump_text or "")
+
+    if not dump_ok:
+        findings.append(("warn", "real_ip",
+                         "Could not read the running configuration, so proxy "
+                         "detection was skipped. Re-run as root. If nginx sits "
+                         "behind Cloudflare or a load balancer without "
+                         "set_real_ip_from/real_ip_header, $remote_addr is the "
+                         "proxy's address: blocks would miss the real client "
+                         "and blocking the proxy would take the whole site off."))
+        return
+
+    if has_from and has_header:
+        findings.append(("ok", "real_ip",
+                         "set_real_ip_from and real_ip_header are configured; "
+                         "$remote_addr should be the true client, which is what "
+                         "geo keys on."))
+        return
+
+    xff_seen = None
+    try:
+        for line in tail_lines(ACCESS_LOG, 2000):
+            if re.search(r'"(?:\d{1,3}\.){3}\d{1,3}(?:, ?\S+)*"', line):
+                xff_seen = True
+                break
+        xff_seen = bool(xff_seen)
+    except (IOError, OSError):
+        xff_seen = None
+
+    if xff_seen:
+        findings.append(("fail", "real_ip",
+                         "X-Forwarded-For values appear in recent access log "
+                         "entries but set_real_ip_from/real_ip_header are NOT "
+                         "configured. $remote_addr is the proxy, so every block "
+                         "either misses its target or takes out every client "
+                         "behind that proxy."))
+    else:
+        findings.append(("warn", "real_ip",
+                         "Cannot confirm whether traffic arrives via a proxy: "
+                         "real_ip is not configured and no X-Forwarded-For was "
+                         "seen recently. If nginx sits behind a CDN, configure "
+                         "set_real_ip_from/real_ip_header before blocking "
+                         "anything."))
+
+
+def cmd_check(args, out):
+    findings = []
+    details = {}
+
+    if not nginx_available():
+        raise ToolError("nginx not found on PATH (%s)." % NGINX_BIN, EXIT_NO_NGINX)
+    findings.append(("ok", "installed", "nginx binary found."))
+
+    running = nginx_running()
+    findings.append(("ok" if running else "warn", "running",
+                     "nginx master process is running." if running else
+                     "No nginx master process found; changes cannot reload."))
+
+    state = load_state()
+    details["blocked"] = len(state["entries"])
+    expired = expired_entries(state["entries"])
+    details["expired"] = len(expired)
+
+    # The entries file missing is an [emerg] on the next start or reload, so it
+    # outranks everything else here.
+    entries_text = read_text(ENTRIES_PATH)
+    if entries_text is None:
+        findings.append(("fail", "entries",
+                         "%s does not exist. `geo` includes it, so nginx will "
+                         "REFUSE TO START or reload until it is back. Run "
+                         "`nginx-blocklist apply`." % ENTRIES_PATH))
+    elif not same_config(entries_text, generate_entries(state["entries"])):
+        findings.append(("warn", "entries",
+                         "%s does not match the state cache (%d entries on disk "
+                         "vs %d in state). Run `nginx-blocklist apply`."
+                         % (ENTRIES_PATH, len(parse_entries(entries_text)),
+                            len(state["entries"]))))
+    else:
+        findings.append(("ok", "entries",
+                         "%s is present and matches state (%d entries)."
+                         % (ENTRIES_PATH, len(state["entries"]))))
+
+    if state.get("pending_reload"):
+        findings.append(("warn", "pending",
+                         "Changes are staged but not live (--defer was used). "
+                         "Run `nginx-blocklist apply`."))
+
+    if expired:
+        findings.append(("warn", "expiry",
+                         "%d entr%s past their expiry and still blocking. Run "
+                         "`nginx-blocklist prune` (see contrib/systemd for a "
+                         "timer)." % (len(expired),
+                                      "y is" if len(expired) == 1 else "ies are")))
+
+    dump_code, dump_text = nginx_dump()
+    if dump_code != 0:
+        findings.append(("warn", "included",
+                         "Could not dump the running configuration (nginx -T "
+                         "exited %d); skipping include, enforcement and proxy "
+                         "checks." % dump_code))
+        dump_text = ""
+        dump_ok = False
+    else:
+        dump_ok = True
+        for path, label in ((CONF_PATH, "geo wrapper"),
+                            (ENTRIES_PATH, "entries file")):
+            if config_was_read(dump_text, path):
+                findings.append(("ok", "included",
+                                 "%s (%s) is read by the running nginx."
+                                 % (path, label)))
+            elif os.path.isfile(path):
+                findings.append(("fail", "included",
+                                 "%s (%s) exists but is NOT read by the running "
+                                 "nginx. Run `nginx-blocklist setup`."
+                                 % (path, label)))
+            else:
+                findings.append(("warn", "included",
+                                 "%s (%s) does not exist. Run "
+                                 "`nginx-blocklist setup`." % (path, label)))
+
+        enforcing = enforcement_present(dump_text)
+        if enforcing:
+            covered, uncovered = enforcement_coverage(dump_text)
+            details["server_blocks_covered"] = covered
+            details["server_blocks_uncovered"] = uncovered
+            if uncovered:
+                # Enforcement exists somewhere, so the blunt present/absent
+                # check is satisfied while these vhosts serve blocked addresses
+                # normally. A site enabled after `setup --enforce` ran lands
+                # here, which is why this is a FAIL and not a note.
+                findings.append(("fail", "enforcement",
+                                 "%d of %d server blocks act on $%s. These do "
+                                 "NOT, and serve blocked addresses normally: "
+                                 "%s%s. Re-run `nginx-blocklist setup "
+                                 "--enforce`."
+                                 % (len(covered), len(covered) + len(uncovered),
+                                    GEO_VAR, ", ".join(uncovered[:5]),
+                                    " and %d more" % (len(uncovered) - 5)
+                                    if len(uncovered) > 5 else "")))
+            else:
+                findings.append(("ok", "enforcement",
+                                 "All %d server blocks act on $%s; matches get "
+                                 "%d." % (len(covered), GEO_VAR, BLOCK_STATUS)))
+        else:
+            findings.append(("fail", "enforcement",
+                             "Nothing in the running configuration acts on $%s. "
+                             "The list is loaded but every blocked address is "
+                             "still served normally. Run `nginx-blocklist setup "
+                             "--enforce`, or add `include %s;` to each server "
+                             "block." % (GEO_VAR, SNIPPET_PATH)))
+
+    check_proxy(dump_text, findings, dump_ok)
+
+    conflicts = conflicting_declarations()
+    if conflicts:
+        findings.append(("fail", "conflict",
+                         "$%s is also declared in: %s. nginx refuses to start "
+                         "on a duplicate variable." % (GEO_VAR, ", ".join(conflicts))))
+
+    # Blocks land in the access log as status 444, which is the only place they
+    # are recorded: `return 444` writes nothing to the error log.
+    try:
+        lines = tail_lines(ACCESS_LOG, ACCESS_LOG_SCAN_LINES)
+        blocked = 0
+        sources = {}
+        for line in lines:
+            match = ACCESS_LOG_STATUS.search(line)
+            if match and match.group(1) == str(BLOCK_STATUS):
+                blocked += 1
+                ip = COMBINED_IP.match(line)
+                if ip:
+                    sources[ip.group(1)] = sources.get(ip.group(1), 0) + 1
+        details["blocked_requests_sampled"] = blocked
+        details["access_log_lines_sampled"] = len(lines)
+        details["top_blocked"] = sorted(
+            sources.items(), key=lambda kv: -kv[1])[:5]
+        findings.append(("ok", "effect",
+                         "%d of the last %d access log lines were closed with "
+                         "%d." % (blocked, len(lines), BLOCK_STATUS)))
+    except (IOError, OSError) as exc:
+        findings.append(("warn", "effect",
+                         "Cannot read %s (%s); skipping the %d count."
+                         % (ACCESS_LOG, exc, BLOCK_STATUS)))
+
+    # A block that overlaps something protected is worth surfacing even when it
+    # was added deliberately with --force.
+    risky = []
+    for cidr in sort_networks(state["entries"].keys()):
+        reasons = safety_findings(cidr, dump_text)
+        if reasons:
+            risky.extend(reasons)
+    if risky:
+        findings.append(("fail", "dangerous",
+                         "Currently blocked entries look dangerous: %s"
+                         % "; ".join(risky[:5])))
+
+    labels = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL"}
+    for status, name, message in findings:
+        out.say("[%s] %-12s %s" % (labels[status], name, message))
+
+    worst = EXIT_VALIDATION if any(f[0] == "fail" for f in findings) else EXIT_OK
+    out.emit({
+        "findings": [{"status": s, "check": n, "message": m}
+                     for s, n, m in findings],
+        "details": details,
+        "ok": worst == EXIT_OK,
+    })
+    return worst
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+class Parser(argparse.ArgumentParser):
+    """argparse exits 2 on a usage error; 2 is our "rolled back" code."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_USAGE, "%s: error: %s\n" % (self.prog, message))
+
+
+def build_parser():
+    parser = Parser(
+        prog="nginx-blocklist",
+        description="Block client addresses in nginx by serving them %d."
+                    % BLOCK_STATUS,
+    )
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the unified diff and the nginx -t result; change nothing")
+    parser.add_argument("--quiet", action="store_true",
+                        help="suppress human-readable output")
+    parser.add_argument("--json", dest="json_mode", action="store_true",
+                        help="machine-readable output")
+    parser.add_argument("--force", action="store_true",
+                        help="bypass the safety guards and the reload interval")
+    parser.add_argument("--defer", action="store_true",
+                        help="write the list but do not reload; `apply` makes it live")
+    parser.add_argument("--reload-interval", type=float,
+                        default=DEFAULT_RELOAD_INTERVAL, metavar="SECONDS",
+                        help="minimum seconds between reloads (default: %(default)s)")
+
+    sub = parser.add_subparsers(dest="command")
+
+    p_add = sub.add_parser("add", help="block one or more addresses or CIDRs")
+    p_add.add_argument("address", nargs="+")
+    p_add.add_argument("--ttl", metavar="DURATION",
+                       help="expire after e.g. 30m, 2h, 7d (default: permanent)")
+    p_add.add_argument("--reason", default="", help="free text, kept in state and as a comment")
+    p_add.add_argument("--source", default="", help="what asked for this block, e.g. wazuh")
+
+    p_remove = sub.add_parser("remove", aliases=["rm", "del", "unblock"],
+                              help="unblock one or more addresses or CIDRs")
+    p_remove.add_argument("address", nargs="+")
+
+    p_list = sub.add_parser("list", aliases=["ls"], help="show the blocklist")
+    p_list.add_argument("--expired", action="store_true",
+                        help="only entries past their expiry")
+
+    p_test = sub.add_parser("test", help="is this address blocked, and by which entry")
+    p_test.add_argument("address")
+
+    p_flush = sub.add_parser("flush", help="remove every entry")
+    p_flush.add_argument("--yes", action="store_true", help="confirm")
+
+    sub.add_parser("prune", help="remove entries past their expiry")
+    sub.add_parser("apply", help="reload if the list on disk is ahead of nginx")
+    sub.add_parser("status", help="counts, pending changes, drift")
+    sub.add_parser("check", help="diagnostics")
+
+    p_setup = sub.add_parser("setup", help="create the files and wire them in")
+    p_setup.add_argument("--enforce", action="store_true",
+                         help="also add the include to every http server block "
+                              "of every config file nginx reads")
+    p_setup.add_argument("--only", action="append", metavar="GLOB",
+                         help="with --enforce, only edit config files whose path "
+                              "matches this glob (repeatable)")
+    return parser
+
+
+COMMANDS = {
+    "add": cmd_add,
+    "remove": cmd_remove, "rm": cmd_remove, "del": cmd_remove,
+    "unblock": cmd_remove,
+    "list": cmd_list, "ls": cmd_list,
+    "test": cmd_test,
+    "flush": cmd_flush,
+    "prune": cmd_prune,
+    "apply": cmd_apply,
+    "status": cmd_status,
+    "check": cmd_check,
+    "setup": cmd_setup,
+}
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return EXIT_USAGE
+
+    out = Out(json_mode=args.json_mode, quiet=args.quiet)
+    try:
+        return COMMANDS[args.command](args, out)
+    except ToolError as exc:
+        if args.json_mode:
+            payload = {"error": exc.message, "exit_code": exc.code}
+            if exc.detail:
+                payload["detail"] = exc.detail
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print("nginx-blocklist: %s" % exc.message, file=sys.stderr)
+            if exc.detail:
+                for key, value in sorted(exc.detail.items()):
+                    if not value:
+                        continue
+                    if isinstance(value, dict):
+                        value = ", ".join("%s -> %s" % (k, v)
+                                          for k, v in sorted(value.items()))
+                    elif isinstance(value, (list, tuple)):
+                        value = "; ".join(str(v) for v in value)
+                    print("  %s: %s" % (key, value), file=sys.stderr)
+        return exc.code
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

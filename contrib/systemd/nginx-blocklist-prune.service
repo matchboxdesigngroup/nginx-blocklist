@@ -1,0 +1,13 @@
+[Unit]
+Description=Drop expired nginx-blocklist entries
+Documentation=file:/usr/local/share/doc/nginx-blocklist/README.md
+After=nginx.service
+Requisite=nginx.service
+
+[Service]
+Type=oneshot
+# The backstop for a block whose removal never arrived -- a missed Wazuh
+# `delete`, an agent restart, a manager failover. Without this, --ttl is
+# recorded but never acted on and blocks accumulate forever.
+ExecStart=/usr/local/sbin/nginx-blocklist --quiet prune
+Nice=5

@@ -1,0 +1,10 @@
+[Unit]
+Description=Drop expired nginx-blocklist entries periodically
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

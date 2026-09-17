@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply staged nginx-blocklist changes periodically
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=30s
+# Blocks staged within the same window go live in one reload. Lower this for a
+# faster response, raise it to reload less often -- it is the whole trade.
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

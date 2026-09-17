@@ -1,0 +1,14 @@
+[Unit]
+Description=Apply staged nginx-blocklist changes
+Documentation=file:/usr/local/share/doc/nginx-blocklist/README.md
+After=nginx.service
+Requisite=nginx.service
+
+[Service]
+Type=oneshot
+# A no-op unless something is pending, so running it often is cheap. This is
+# what turns an alert storm into one reload: the Wazuh responder runs with
+# AR_DEFER=1 and returns immediately, and every block staged since the last
+# run goes live together here.
+ExecStart=/usr/local/sbin/nginx-blocklist --quiet apply
+Nice=5
