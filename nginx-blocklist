@@ -1516,6 +1516,30 @@ def dumped_config_files(dump_text):
     return re.findall(r"^# configuration file (\S+?):", dump_text or "", re.M)
 
 
+def include_covers(dump_text, target):
+    """Does any include directive anywhere in the config glob to `target`?
+
+    Matching the literal string `include /etc/nginx/conf.d/*.conf;` is not
+    enough: nginx resolves a relative pattern against its prefix, so
+    `include conf.d/*.conf;` is the same directive written differently, and so
+    is `include /etc/nginx/conf.d/*;`. Missing one of those spellings makes
+    setup add a *second* include, and every file in conf.d is then parsed
+    twice -- which surfaces as a "directive is duplicate" [emerg] from whatever
+    unrelated file happens to declare a once-only directive.
+
+    Walks every include in the dump, so one nested inside another included
+    file counts just as much as one in nginx.conf itself.
+    """
+    prefix = nginx_prefix()
+    for match in INCLUDE_RE.finditer(dump_text or ""):
+        pattern = match.group(1).strip().strip("\"'")
+        if not os.path.isabs(pattern):
+            pattern = os.path.join(prefix, pattern)
+        if fnmatch.fnmatch(target, pattern):
+            return True
+    return False
+
+
 def cmd_setup(args, out):
     """Create the generated files and wire them into the running config.
 
@@ -1563,6 +1587,7 @@ def cmd_setup(args, out):
     # back the text the previous one produced rather than the original, and
     # offsets are recomputed against it.
     edits = {}  # path -> (original text, candidate text)
+    notes = {}  # path -> why it is being edited
 
     def staged(path):
         return edits[path][1] if path in edits else read_text(path)
@@ -1572,8 +1597,7 @@ def cmd_setup(args, out):
 
     # Step 2: the conf.d include.
     if not (config_was_read(dump_text, CONF_PATH)
-            or re.search(r"^\s*include\s+%s/\*\.conf\s*;" % re.escape(conf_dir),
-                         dump_text, re.M)):
+            or include_covers(dump_text, CONF_PATH)):
         original = staged(main_conf)
         if original is None:
             raise ToolError("cannot read %s" % main_conf, EXIT_USAGE)
@@ -1584,6 +1608,7 @@ def cmd_setup(args, out):
                 "`%s` inside it by hand." % (main_conf, include_line),
                 EXIT_USAGE,
             )
+        notes.setdefault(main_conf, []).append("conf.d include")
         stage(main_conf, original,
               original[:point]
               + "\n    # Added by nginx-blocklist setup.\n    "
@@ -1614,6 +1639,8 @@ def cmd_setup(args, out):
                            + "\n        # Added by nginx-blocklist setup.\n        "
                            + snippet_line + "\n"
                            + updated[point:])
+            notes.setdefault(path, []).append(
+                "+%d server block%s" % (len(points), "" if len(points) == 1 else "s"))
             stage(path, original, updated)
     elif enforcement_present(dump_text) is False:
         out.warn("NOTE: no server block acts on $%s yet, so nothing will be "
@@ -1654,8 +1681,7 @@ def cmd_setup(args, out):
     if edits:
         out.say("Files to edit (%d):" % len(edits))
         for path in sorted(edits):
-            added = edits[path][1].count(snippet_line) - edits[path][0].count(snippet_line)
-            note = "  (+%d server block%s)" % (added, "" if added == 1 else "s") if added else ""
+            note = "  (%s)" % ", ".join(notes[path]) if notes.get(path) else ""
             link = " -> %s" % os.path.realpath(path) if os.path.islink(path) else ""
             out.say("  %s%s%s" % (path, link, note))
         out.say("")

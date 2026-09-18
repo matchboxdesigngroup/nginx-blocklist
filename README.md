@@ -164,6 +164,26 @@ could cause, so `flush` empties the file rather than removing it, an empty list
 still renders a header, `status` and `check` both call the file's absence out
 explicitly, and an integration test asserts `nginx -t` passes on an empty list.
 
+**A conf.d include has several spellings, and adding a second one is quietly
+destructive.** nginx resolves a relative include against its prefix, so
+`include conf.d/*.conf;`, `include /etc/nginx/conf.d/*.conf;` and
+`include /etc/nginx/conf.d/*;` are all the same directive. Detecting only the
+literal absolute form makes `setup` add a *second* include, every file in
+conf.d is then parsed twice, and the failure surfaces from somewhere else
+entirely:
+
+```
+nginx: [emerg] "real_ip_header" directive is duplicate in
+       /etc/nginx/conf.d/cloudflare-real-ip.conf:31
+```
+
+Nothing is wrong with that file — it is simply the first once-only directive
+nginx meets on the second pass. `setup` now resolves every include pattern
+against the prefix and globs it against the target, so any spelling counts as
+covered. Validate-then-commit caught this and rolled back cleanly when it
+happened, which is the point of the cycle; an integration test now reproduces
+the relative-include case directly.
+
 **`nginx -T` does list files included from inside a `geo` block.** Both the
 wrapper and the entry list appear as `# configuration file <path>:` headers, so
 the "is nginx actually reading this?" guard works for both — the same guard

@@ -64,6 +64,9 @@ class Sandbox:
             "NGINX_BLOCKLIST_SNIPPET": self.snippet,
             "NGINX_BLOCKLIST_STATE_DIR": self.state_dir,
             "NGINX_BLOCKLIST_NEVER_BLOCK": self.never_block,
+            # Fixes the prefix that relative include patterns resolve against,
+            # so include_covers() does not depend on the host's nginx build.
+            "NGINX_BLOCKLIST_NGINX_ARGS": "-p %s" % self.root,
         })
 
     def destroy(self):
@@ -343,6 +346,39 @@ stream {
             "    listen 443 ssl;\n    if ($bad_client) { return 444; }\n}")
         _covered, uncovered = self.mod.enforcement_coverage(dump)
         self.assertEqual(uncovered, [])
+
+
+class TestIncludeCoverage(Base):
+    """A conf.d include has several spellings; missing one makes setup add a
+    second include, and every file in conf.d is then parsed twice."""
+
+    def covers(self, directive):
+        return self.mod.include_covers(directive, self.box.conf)
+
+    def test_absolute_glob(self):
+        self.assertTrue(self.covers("    include %s/conf.d/*.conf;" % self.box.root))
+
+    def test_relative_glob_resolves_against_the_prefix(self):
+        self.assertTrue(self.covers("    include conf.d/*.conf;"))
+
+    def test_glob_without_the_extension(self):
+        self.assertTrue(self.covers("    include %s/conf.d/*;" % self.box.root))
+
+    def test_the_exact_file(self):
+        self.assertTrue(self.covers("    include %s;" % self.box.conf))
+
+    def test_a_quoted_pattern(self):
+        self.assertTrue(self.covers('    include "conf.d/*.conf";'))
+
+    def test_an_unrelated_include_does_not_count(self):
+        self.assertFalse(self.covers("    include %s/other/*.conf;" % self.box.root))
+        self.assertFalse(self.covers("    include sites-enabled/*;"))
+
+    def test_nothing_at_all(self):
+        self.assertFalse(self.covers(""))
+
+    def test_a_commented_out_include_is_ignored(self):
+        self.assertFalse(self.covers("    # include conf.d/*.conf;"))
 
 
 class TestScanner(Base):

@@ -226,6 +226,50 @@ run --quiet setup --enforce --only "$D/sites-enabled/other*" >/dev/null 2>&1
 grep -q 'blocklist.conf' "$D/sites-available/other.example" \
     && ok "--only includes matching files" || bad "--only includes matching files"
 
+printf '\n-- a relative conf.d include is not duplicated --\n'
+# Regression: nginx resolves `include conf.d/*.conf;` against its prefix, so it
+# is the same directive as the absolute spelling. Adding a second include makes
+# every file in conf.d parse twice, which surfaces as a "directive is
+# duplicate" [emerg] from whatever unrelated file declares a once-only
+# directive -- real_ip_header, in the case this was found on.
+(
+    R="$D/rel"
+    mkdir -p "$R/conf.d" "$R/snippets" "$R/state"
+    cat > "$R/conf.d/cloudflare-real-ip.conf" <<'CFEOF'
+set_real_ip_from 173.245.48.0/20;
+real_ip_header CF-Connecting-IP;
+CFEOF
+    cat > "$R/nginx.conf" <<EOF
+pid $R/nginx.pid;
+error_log $R/error.log info;
+events { worker_connections 64; }
+http {
+    access_log off;
+    client_body_temp_path $R/cbt; proxy_temp_path $R/pt; fastcgi_temp_path $R/ft;
+    uwsgi_temp_path $R/ut; scgi_temp_path $R/st;
+    include conf.d/*.conf;
+    server { server_name rel.invalid; location / { return 200 "hi\n"; } }
+}
+EOF
+    export NGINX_BLOCKLIST_CONF="$R/conf.d/blocklist.conf"
+    export NGINX_BLOCKLIST_ENTRIES="$R/blocked_ips.conf"
+    export NGINX_BLOCKLIST_SNIPPET="$R/snippets/blocklist.conf"
+    export NGINX_BLOCKLIST_STATE_DIR="$R/state"
+    export NGINX_BLOCKLIST_NGINX_ARGS="-c $R/nginx.conf -p $R -e $R/error.log"
+
+    "$TOOL" --quiet setup --enforce >/dev/null 2>&1
+    rc=$?
+    # setup does not reload, so no running nginx is needed here.
+    includes=$(grep -c "include conf.d/\*.conf;" "$R/nginx.conf")
+    nginx -t -c "$R/nginx.conf" -p "$R" -e "$R/error.log" >/dev/null 2>&1
+    tested=$?
+    printf '%s %s %s\n' "$rc" "$includes" "$tested" > "$D/rel.result"
+)
+read -r rel_rc rel_includes rel_test < "$D/rel.result"
+check "setup succeeds with a relative conf.d include" "$rel_rc" "0"
+check "the relative include is not duplicated" "$rel_includes" "1"
+check "nginx -t still passes afterwards" "$rel_test" "0"
+
 printf '\n-- result --\n'
 printf 'passed: %d  failed: %d\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
