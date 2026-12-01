@@ -29,7 +29,15 @@
 #   AR_LOCK_WAIT  seconds to wait on a concurrent run (default: 30)
 #   AR_KEY_PREFIX check_keys handshake key prefix (default: nginx-blocklist)
 #   AR_HANDSHAKE  1 to perform the stateful handshake, 0 to skip (default: 1)
+#   AR_V6_PREFIX  prefix an IPv6 srcip is widened to before blocking (default: 64)
+#   AR_V4_PREFIX  prefix an IPv4 srcip is widened to before blocking (default: 32)
 #   NGINX_BLOCKLIST_BIN, AR_LOG, AR_LOCK
+#
+# AR_V6_PREFIX exists because one IPv6 host normally owns a whole /64 and can
+# rotate through it at will: blocking the single address an alert named lets
+# the same client carry on from its neighbour. Set it to 128 to block single
+# addresses only. Values broader than /48 (v6) or /24 (v4) are refused, since
+# nginx-blocklist would reject them without --force anyway.
 #
 # AR_TTL is a backstop, not the primary expiry: Wazuh's <timeout> is. It exists
 # because a missed `delete` -- agent restart, manager failover, a dropped queue
@@ -62,6 +70,8 @@ AR_LOCK_WAIT="${AR_LOCK_WAIT:-30}"
 # the way firewall-drop does.
 AR_KEY_PREFIX="${AR_KEY_PREFIX:-nginx-blocklist}"
 AR_HANDSHAKE="${AR_HANDSHAKE:-1}"
+AR_V6_PREFIX="${AR_V6_PREFIX:-64}"
+AR_V4_PREFIX="${AR_V4_PREFIX:-32}"
 NGINX_BLOCKLIST_BIN="${NGINX_BLOCKLIST_BIN:-/usr/local/sbin/nginx-blocklist}"
 
 PROG="nginx-blocklist-ar"
@@ -195,6 +205,40 @@ if ! python3 -c 'import ipaddress,sys; ipaddress.ip_network(sys.argv[1], strict=
 fi
 
 # --------------------------------------------------------------------------
+# Widen the srcip to the network we actually block: by default its /64 for
+# IPv6, the address itself for IPv4. An srcip that already carries a prefix
+# (a manual invocation) is taken as given.
+#
+# Prints the network, then the srcip as a host network (/32 or /128) on a
+# second line, which `delete` also removes so that single-address blocks made
+# before this widening existed are still lifted by Wazuh.
+# --------------------------------------------------------------------------
+WIDENED=$(python3 -I -c '
+import ipaddress, sys
+src, v4, v6 = sys.argv[1].strip(), sys.argv[2], sys.argv[3]
+try:
+    v4, v6 = int(v4), int(v6)
+except ValueError:
+    sys.exit("AR_V4_PREFIX and AR_V6_PREFIX must be integers")
+if not 24 <= v4 <= 32:
+    sys.exit("AR_V4_PREFIX=%d is outside 24..32" % v4)
+if not 48 <= v6 <= 128:
+    sys.exit("AR_V6_PREFIX=%d is outside 48..128" % v6)
+if "/" in src:
+    print(ipaddress.ip_network(src, strict=False))
+    print("")
+    sys.exit(0)
+ip = ipaddress.ip_address(src)
+prefix = v6 if ip.version == 6 else v4
+print(ipaddress.ip_network("%s/%d" % (ip, prefix), strict=False))
+print(ipaddress.ip_network(ip))
+' "$SRCIP" "$AR_V4_PREFIX" "$AR_V6_PREFIX" 2>&1) || die "could not widen '$SRCIP': $WIDENED"
+
+TARGET=$(sed -n 1p <<< "$WIDENED")
+HOST_NET=$(sed -n 2p <<< "$WIDENED")
+[ "$HOST_NET" = "$TARGET" ] && HOST_NET=""
+
+# --------------------------------------------------------------------------
 # Preconditions
 # --------------------------------------------------------------------------
 if [ ! -x "$NGINX_BLOCKLIST_BIN" ]; then
@@ -213,6 +257,7 @@ if [ "$(id -u)" -ne 0 ] && [ "${NGINX_BLOCKLIST_SKIP_ROOT_CHECK:-}" != "1" ]; th
 fi
 
 CONTEXT="command=$COMMAND srcip=$SRCIP"
+[ -n "$HOST_NET" ] && CONTEXT="$CONTEXT target=$TARGET"
 [ -n "$RULE" ] && CONTEXT="$CONTEXT rule=$RULE"
 
 # --------------------------------------------------------------------------
@@ -227,12 +272,16 @@ declare -a ARGS
 if [ "$COMMAND" = "add" ]; then
     ARGS=(--quiet)
     [ "$AR_DEFER" = "1" ] && ARGS+=(--defer)
-    ARGS+=(add "$SRCIP" --source wazuh --ttl "$AR_TTL")
-    [ -n "$RULE$DESC" ] && ARGS+=(--reason "rule ${RULE:-?}: ${DESC:-active response}")
+    ARGS+=(add "$TARGET" --source wazuh --ttl "$AR_TTL")
+    [ -n "$RULE$DESC" ] && ARGS+=(--reason "rule ${RULE:-?}: ${DESC:-active response} (srcip $SRCIP)")
 else
     ARGS=(--quiet)
     [ "$AR_DEFER" = "1" ] && ARGS+=(--defer)
-    ARGS+=(remove "$SRCIP")
+    # The host network too: a block written by an older version of this script
+    # is keyed on the bare address, and its delete arrives here now. Removing
+    # an entry that is not present is a no-op.
+    ARGS+=(remove "$TARGET")
+    [ -n "$HOST_NET" ] && ARGS+=("$HOST_NET")
 fi
 
 run_tool() {
@@ -250,7 +299,12 @@ run_tool() {
 # block. AR_LOCK_WAIT bounds that wait.
 # --------------------------------------------------------------------------
 if [ "$COMMAND" = "add" ] && [ "$STDIN_MODE" -eq 1 ] && [ "$AR_HANDSHAKE" = "1" ]; then
-    if ! check_keys "${AR_KEY_PREFIX}-${SRCIP}"; then
+    # Keyed on the widened network when there is one, so a second address from
+    # an already-blocked /64 is recognised by execd as the same response. An
+    # unwidened address keeps the bare-srcip key it always had.
+    KEY_ADDR="$SRCIP"
+    [ -n "$HOST_NET" ] && KEY_ADDR="$TARGET"
+    if ! check_keys "${AR_KEY_PREFIX}-${KEY_ADDR}"; then
         # execd believes this address is already blocked. Trust the real system
         # state over its bookkeeping: if it really is blocked we are genuinely
         # redundant; if it is not, execd is stale (a missed delete, a manual
