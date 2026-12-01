@@ -126,6 +126,42 @@ check "stale abort still applies" "$?" "0"
 blocked 198.51.100.26 && ok "override blocks the address" || bad "override blocks the address"
 logged "OVERRIDE" && ok "override is logged" || bad "override is logged"
 
+printf '\n-- IPv6 widening --\n'
+"$NGINX_BLOCKLIST_BIN" --quiet flush --yes >/dev/null 2>&1
+alert add 2001:db8:1e4:621::2d4:c6 | AR_HANDSHAKE=0 "$AR" >/dev/null 2>&1
+check "v6 add exits 0" "$?" "0"
+grep -q '^2001:db8:1e4:621::/64 ' "$D/blocked_ips.conf" && ok "v6 srcip is blocked as its /64" || bad "v6 srcip is blocked as its /64"
+blocked 2001:db8:1e4:621::22d:e7 && ok "a neighbour in the /64 is blocked" || bad "a neighbour in the /64 is blocked"
+blocked 2001:db8:1e4:622::1 && bad "the next /64 is not blocked" || ok "the next /64 is not blocked"
+logged "target=2001:db8:1e4:621::/64" && ok "target is logged" || bad "target is logged"
+grep -q 'srcip 2001:db8:1e4:621::2d4:c6' "$D/blocked_ips.conf" && ok "original srcip kept in the reason" || bad "original srcip kept in the reason"
+
+out=$( { alert add 2001:db8:1e4:621::22d:e7; printf '{"version":1,"command":"abort"}\n'; } | "$AR" 2>&1 )
+printf '%s' "$out" | grep -q 'nginx-blocklist-2001:db8:1e4:621::/64' && ok "handshake key is the /64" || bad "handshake key is the /64"
+logged "SKIP command=add srcip=2001:db8:1e4:621::22d:e7" && ok "neighbour add is skipped as already blocked" || bad "neighbour add is skipped as already blocked"
+
+alert delete 2001:db8:1e4:621::2d4:c6 | AR_HANDSHAKE=0 "$AR" >/dev/null 2>&1
+check "v6 delete exits 0" "$?" "0"
+blocked 2001:db8:1e4:621::22d:e7 && bad "v6 delete lifts the /64" || ok "v6 delete lifts the /64"
+
+# A /128 written by the previous version must still be lifted by its delete.
+"$NGINX_BLOCKLIST_BIN" --quiet add 2001:db8:1e4:621::2d4:c6 >/dev/null 2>&1
+alert delete 2001:db8:1e4:621::2d4:c6 | AR_HANDSHAKE=0 "$AR" >/dev/null 2>&1
+blocked 2001:db8:1e4:621::2d4:c6 && bad "delete lifts a legacy /128" || ok "delete lifts a legacy /128"
+
+alert add 2001:db8:1e4:621::2d4:c6 | AR_V6_PREFIX=128 AR_HANDSHAKE=0 "$AR" >/dev/null 2>&1
+blocked 2001:db8:1e4:621::22d:e7 && bad "AR_V6_PREFIX=128 blocks only the address" || ok "AR_V6_PREFIX=128 blocks only the address"
+blocked 2001:db8:1e4:621::2d4:c6 && ok "AR_V6_PREFIX=128 still blocks the srcip" || bad "AR_V6_PREFIX=128 still blocks the srcip"
+"$NGINX_BLOCKLIST_BIN" --quiet flush --yes >/dev/null 2>&1
+
+alert add 2001:db8:1e4:621::1 | AR_V6_PREFIX=32 AR_HANDSHAKE=0 "$AR" >/dev/null 2>&1
+check "a prefix broader than /48 is refused" "$?" "1"
+blocked 2001:db8:1e4:621::1 && bad "nothing blocked on a bad prefix" || ok "nothing blocked on a bad prefix"
+
+alert add 198.51.100.40 | AR_HANDSHAKE=0 "$AR" >/dev/null 2>&1
+grep -q '^198.51.100.40/32 ' "$D/blocked_ips.conf" && ok "v4 stays a single address by default" || bad "v4 stays a single address by default"
+"$NGINX_BLOCKLIST_BIN" --quiet flush --yes >/dev/null 2>&1
+
 printf '\n-- defer --\n'
 "$NGINX_BLOCKLIST_BIN" --quiet flush --yes >/dev/null 2>&1
 alert add 198.51.100.30 | AR_DEFER=1 AR_HANDSHAKE=0 "$AR" >/dev/null 2>&1

@@ -55,8 +55,25 @@ Via `/etc/default/nginx-blocklist-ar` or the environment:
 | `AR_LOCK_WAIT` | `30` | seconds to wait on a concurrent run |
 | `AR_KEY_PREFIX` | `nginx-blocklist` | `check_keys` handshake key prefix |
 | `AR_HANDSHAKE` | `1` | `0` skips the stateful handshake |
+| `AR_V6_PREFIX` | `64` | prefix an IPv6 `srcip` is widened to (48–128) |
+| `AR_V4_PREFIX` | `32` | prefix an IPv4 `srcip` is widened to (24–32) |
 | `NGINX_BLOCKLIST_BIN` | `/usr/local/sbin/nginx-blocklist` | the tool |
 | `AR_LOG` | `/var/ossec/logs/active-responses.log` | where events are logged |
+
+### IPv6 sources are blocked as their /64
+
+One IPv6 host normally holds a whole /64 and can rotate through it, so
+blocking the single address an alert named only stops it until the client's
+next request comes from a neighbour. By default an IPv6 `srcip` is widened to
+its /64 before blocking (`2a13:9500:1e4:621::2d4:c6` → `2a13:9500:1e4:621::/64`);
+IPv4 stays a single address. The original `srcip` is kept in the block's reason,
+and the handshake key is the /64, so a second alert from the same /64 is
+skipped as already blocked. `delete` lifts the /64, and also the bare address,
+so blocks made before this change still clear.
+
+`never-block` and the other safety guards are checked against the whole /64:
+if your own monitoring sits in the same /64 as an alerting address, the block
+is refused. Set `AR_V6_PREFIX=128` for the old single-address behaviour.
 
 ### `AR_TTL` is a backstop, not the primary expiry
 
